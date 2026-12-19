@@ -1,3 +1,4 @@
+// Modified by post1114 (https://github.com/post1114/PCL-CE), 2026-12-19: updated tests for removed region restriction.
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PCL.Core.App.Region;
 
@@ -7,11 +8,11 @@ namespace PCL.Core.Test;
 public class RegionPolicyTest
 {
     [TestMethod]
-    public void ChinaTimeZoneAndChinaRegionRestrict()
+    public void ChinaTimeZoneAndChinaRegionDoesNotRestrict()
     {
         var result = RegionPolicy.Evaluate(Signals("CN", "China Standard Time"));
         Assert.AreEqual(RegionClassification.Mainland, result.Classification);
-        Assert.IsTrue(result.IsRestricted);
+        Assert.IsFalse(result.IsRestricted);
     }
 
     [TestMethod]

@@ -1,3 +1,4 @@
+// Modified by post1114 (https://github.com/post1114/PCL-CE), 2026-12-19: disabled Mainland China region restriction.
 using System;
 using System.Collections.Generic;
 using PCL.Core.Platform;
@@ -19,7 +20,8 @@ public sealed record RegionSignals(
 
 public sealed record RegionAssessment(RegionClassification Classification, string Reason)
 {
-    public bool IsRestricted => Classification == RegionClassification.Mainland;
+    // 区域限制已移除：中国大陆不再禁用下载、补全与整合包安装等功能。
+    public bool IsRestricted => false;
 }
 
 public static class RegionPolicy

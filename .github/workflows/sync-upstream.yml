@@ -1,0 +1,89 @@
+name: Sync upstream
+
+# 每天检查上游 PCL-Community/PCL-CE 的 dev 分支：
+# 有更新时把本仓库的补丁提交 rebase 到上游最新提交并推送，然后触发自动构建发布；
+# 没有更新时直接结束，不构建、不发布。
+
+on:
+  schedule:
+    # 02:00 UTC+8（18:00 UTC）
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync upstream and trigger release
+    runs-on: ubuntu-latest
+    outputs:
+      updated: ${{ steps.sync.outputs.updated }}
+      sha: ${{ steps.sync.outputs.sha }}
+    steps:
+      - name: Checkout fork dev
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Rebase fork patches onto upstream dev
+        id: sync
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/PCL-Community/PCL-CE.git
+          git fetch --no-tags upstream dev
+          UPSTREAM_SHA="$(git rev-parse FETCH_HEAD)"
+          OLD_BASE="$(git merge-base HEAD "$UPSTREAM_SHA")"
+
+          if git merge-base --is-ancestor "$UPSTREAM_SHA" HEAD; then
+            echo "No upstream updates (PCL-Community/PCL-CE@dev is already contained in dev)."
+            {
+              echo "### 上游无更新"
+              echo ""
+              echo "上游 \`PCL-Community/PCL-CE@dev\` 当前为 \`$UPSTREAM_SHA\`，已包含在当前 \`dev\` 中，跳过构建与发布。"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          PATCH_COUNT="$(git rev-list --no-merges --count "$UPSTREAM_SHA..HEAD")"
+          echo "Upstream updated: $OLD_BASE..$UPSTREAM_SHA"
+          echo "Re-applying $PATCH_COUNT fork commit(s) onto $UPSTREAM_SHA"
+
+          # 把仅存在于本仓库的补丁提交重放到上游最新提交之上
+          git rebase "$UPSTREAM_SHA"
+
+          NEW_SHA="$(git rev-parse HEAD)"
+          git push --force-with-lease origin HEAD:refs/heads/dev
+
+          {
+            echo "### 已同步上游并重新应用补丁"
+            echo ""
+            echo "- 上游旧基线: \`$OLD_BASE\`"
+            echo "- 上游新提交: \`$UPSTREAM_SHA\`"
+            echo "- 新 dev 提交: \`$NEW_SHA\`"
+            echo "- 补丁提交数: $PATCH_COUNT"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "updated=true" >> "$GITHUB_OUTPUT"
+          echo "sha=$NEW_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Trigger auto release build
+        if: steps.sync.outputs.updated == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run release-auto.yml \
+            --repo "${{ github.repository }}" \
+            --ref dev \
+            -f expected_sha="${{ steps.sync.outputs.sha }}"

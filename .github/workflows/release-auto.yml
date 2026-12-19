@@ -1,0 +1,164 @@
+name: Auto release
+
+# 由 Sync upstream 工作流在上游更新后触发，也可手动运行：
+# 构建全部平台并创建 GitHub Release。版本号沿用 metadata.json 的 base，
+# 仅发布标签追加 -auto.<run_number>，不修改仓库中的版本号。
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: 'Expected dev commit SHA to build (optional guard)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare release version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      sha: ${{ steps.meta.outputs.sha }}
+    steps:
+      - name: Checkout dev
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Resolve version
+        id: meta
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          SHA="$(git rev-parse HEAD)"
+          if [ -n "$EXPECTED_SHA" ] && [ "$SHA" != "$EXPECTED_SHA" ]; then
+            echo "::error::dev has moved: expected $EXPECTED_SHA, got $SHA"
+            exit 1
+          fi
+          BASE_VERSION="$(jq -r '.version.base' PCL.Launcher/Resources/metadata.json)"
+          VERSION="${BASE_VERSION}-auto.${{ github.run_number }}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "Release version: $VERSION (from $SHA)"
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows_x64
+            runner: windows-latest
+            rid: win-x64
+            platform: x64
+          - target: windows_ARM64
+            runner: windows-latest
+            rid: win-arm64
+            platform: ARM64
+          - target: linux_x64
+            runner: ubuntu-latest
+            rid: linux-x64
+            platform: x64
+          - target: linux_ARM64
+            runner: ubuntu-24.04-arm
+            rid: linux-arm64
+            platform: ARM64
+          - target: macos_ARM64
+            runner: macos-latest
+            rid: osx-arm64
+            platform: ARM64
+          - target: macos_x64
+            runner: macos-latest
+            rid: osx-x64
+            platform: x64
+    uses: ./.github/workflows/reusable-build.yml
+    with:
+      configuration: Release
+      target: ${{ matrix.target }}
+      rid: ${{ matrix.rid }}
+      platform: ${{ matrix.platform }}
+      runner: ${{ matrix.runner }}
+      version: ${{ needs.prepare.outputs.version }}
+      include_secrets: false
+      include_apple_signing: false
+
+  release:
+    name: Publish GitHub Release
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout dev
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: PCL2_CE_Release_*
+          path: ./release
+          merge-multiple: true
+
+      - name: Generate release notes
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin >/dev/null 2>&1 || true
+          PREV_TAG="$(git tag -l 'v*-auto.*' --sort=-version:refname | grep -vx "$TAG" | head -n 1 || true)"
+          {
+            echo "自动同步上游 [PCL-Community/PCL-CE](https://github.com/PCL-Community/PCL-CE) \`dev\` 构建，并重新应用本仓库补丁（取消中国大陆下载限制、无需正版档案即可创建离线档案）。"
+            echo ""
+            echo "- 版本: \`$VERSION\`"
+            echo "- 提交: \`$SHA\`"
+            echo ""
+            if [ -n "$PREV_TAG" ]; then
+              echo "### 自 \`$PREV_TAG\` 以来的变更"
+              echo ""
+              git log --no-merges -n 80 --pretty='- %s (%h)' "${PREV_TAG}..HEAD"
+            else
+              echo "### 最近提交"
+              echo ""
+              git log --no-merges -n 30 --pretty='- %s (%h)' HEAD
+            fi
+          } > notes.md
+          cat notes.md
+
+      - name: Create Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh release
+          TITLE="PCL CE ${VERSION}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" release/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$SHA" \
+              --title "$TITLE" \
+              --notes-file notes.md
+          fi
